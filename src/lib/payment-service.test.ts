@@ -80,7 +80,11 @@ describe("payment order reuse", () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedCreateResponse()), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(createV2PayRequest(9)).resolves.toMatchObject({ payType: "qrcode", tradeNo: "PAY-9" });
+    const result = await createV2PayRequest(9);
+    expect(result).toMatchObject({ payType: "qrcode", tradeNo: "PAY-9" });
+    const remainingSeconds = (Date.parse(result.expiresAt || "") - Date.now()) / 1000;
+    expect(remainingSeconds).toBeGreaterThan(295);
+    expect(remainingSeconds).toBeLessThanOrEqual(300);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/create");

@@ -2,10 +2,10 @@ import "server-only";
 
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
-import { getPaymentExpiry } from "@/lib/payment-info";
 import { createV2PaySignature, formatV2PayMoney, isV2PayTimestampFresh, parseV2PayMoney, verifyV2PaySignature, type V2PayParams } from "@/lib/v2pay";
 
 const defaultApiBaseUrl = "https://v2pay.ruantech.top";
+const paymentExpirySeconds = 5 * 60;
 const supportedMethods = new Set(["web", "h5", "jump"]);
 const supportedPaymentTypes = new Set(["alipay", "wxpay", "qqpay"]);
 const supportedDevices = new Set(["pc", "mobile", "qq", "wechat", "alipay"]);
@@ -39,9 +39,9 @@ function getMobilePaymentUrl() {
   }
 }
 
-function getPaymentExpiresAt(payInfo: unknown, createdAt: Date | null) {
+function getPaymentExpiresAt(createdAt: Date | null) {
   if (!createdAt) return null;
-  return getPaymentExpiry(payInfo, createdAt) ?? new Date(createdAt.getTime() + 300_000);
+  return new Date(createdAt.getTime() + paymentExpirySeconds * 1000);
 }
 
 function getV2PayConfig(): V2PayConfig {
@@ -100,7 +100,7 @@ function getCachedPayment(order: Pick<PaymentOrderRecord, "paymentPayType" | "pa
     payType: order.paymentPayType,
     payInfo: order.paymentPayInfo,
     tradeNo: order.paymentTradeNo ?? "",
-    expiresAt: getPaymentExpiresAt(order.paymentPayInfo, order.paymentCreatedAt)?.toISOString() ?? null,
+    expiresAt: getPaymentExpiresAt(order.paymentCreatedAt)?.toISOString() ?? null,
     mobilePaymentUrl: getMobilePaymentUrl(),
   };
 }
@@ -193,7 +193,7 @@ async function createV2PayRequestFromProvider(orderId: number, request?: Request
     payType,
     payInfo,
     tradeNo: typeof result.trade_no === "string" ? result.trade_no : "",
-    expiresAt: getPaymentExpiresAt(payInfo, createdAt)?.toISOString() ?? null,
+    expiresAt: getPaymentExpiresAt(createdAt)?.toISOString() ?? null,
     mobilePaymentUrl: config.mobilePaymentUrl,
   };
 }
