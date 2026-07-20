@@ -1,0 +1,168 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum SelectionType {
+  SINGLE
+  MULTIPLE
+}
+
+enum OrderStatus {
+  PENDING_CONFIRMATION
+  PREPARING
+  READY_PENDING_PAYMENT
+  READY
+  COMPLETED
+}
+
+model Shop {
+  id            Int            @id @default(1)
+  name          String         @db.VarChar(80)
+  intro         String         @default("") @db.VarChar(500)
+  avatarUrl     String?        @db.VarChar(500)
+  bannerUrl     String?        @db.VarChar(500)
+  themeColor    String         @default("#22c55e") @db.VarChar(20)
+  minOrderFen   Int            @default(0)
+  manualClosed  Boolean        @default(false)
+  closedMessage String         @default("店铺休息中") @db.VarChar(120)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  hours         BusinessHour[]
+  categories    Category[]
+  promotions    Promotion[]
+  orders        Order[]
+}
+
+model BusinessHour {
+  id          String  @id @default(cuid())
+  shopId      Int
+  weekday     Int
+  enabled     Boolean @default(true)
+  startMinute Int
+  endMinute   Int
+  shop        Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@unique([shopId, weekday])
+  @@index([shopId])
+}
+
+model Category {
+  id           String            @id @default(cuid())
+  shopId       Int
+  name         String            @db.VarChar(50)
+  sortOrder    Int               @default(0)
+  enabled      Boolean           @default(true)
+  createdAt    DateTime          @default(now())
+  shop         Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  productLinks ProductCategory[]
+
+  @@index([shopId, sortOrder])
+}
+
+model Product {
+  id           String        @id @default(cuid())
+  name         String        @db.VarChar(100)
+  description  String        @default("") @db.VarChar(1000)
+  basePriceFen Int
+  imageUrl     String?       @db.VarChar(500)
+  enabled      Boolean       @default(true)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+  categories   ProductCategory[]
+  optionGroups OptionGroup[]
+}
+
+model ProductCategory {
+  productId String
+  categoryId String
+  sortOrder Int      @default(0)
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category  Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([productId, categoryId])
+  @@index([categoryId, sortOrder])
+}
+
+model OptionGroup {
+  id            String        @id @default(cuid())
+  productId     String
+  name          String        @db.VarChar(50)
+  required      Boolean       @default(true)
+  selectionType SelectionType @default(SINGLE)
+  minSelect     Int           @default(1)
+  maxSelect     Int           @default(1)
+  sortOrder     Int           @default(0)
+  product       Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  items         OptionItem[]
+
+  @@index([productId, sortOrder])
+}
+
+model OptionItem {
+  id            String      @id @default(cuid())
+  optionGroupId String
+  name          String      @db.VarChar(50)
+  priceDeltaFen Int         @default(0)
+  isDefault     Boolean     @default(false)
+  enabled       Boolean     @default(true)
+  sortOrder     Int         @default(0)
+  optionGroup   OptionGroup @relation(fields: [optionGroupId], references: [id], onDelete: Cascade)
+
+  @@index([optionGroupId, sortOrder])
+}
+
+model Promotion {
+  id           String  @id @default(cuid())
+  shopId       Int
+  thresholdFen Int
+  discountFen  Int
+  enabled      Boolean @default(true)
+  sortOrder    Int     @default(0)
+  shop         Shop    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, sortOrder])
+}
+
+model Order {
+  id                    Int         @id @default(autoincrement())
+  shopId                Int
+  status                OrderStatus @default(PENDING_CONFIRMATION)
+  idempotencyToken      String      @unique @db.VarChar(64)
+  subtotalFen           Int
+  discountFen           Int
+  totalFen              Int
+  promotionThresholdFen Int?
+  promotionDiscountFen  Int?
+  createdAt             DateTime    @default(now())
+  confirmedAt           DateTime?
+  readyAt               DateTime?
+  paidAt                DateTime?
+  completedAt           DateTime?
+  updatedAt             DateTime    @updatedAt
+  shop                  Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  items                 OrderItem[]
+
+  @@index([shopId, status, createdAt])
+  @@index([shopId, completedAt])
+}
+
+model OrderItem {
+  id            String @id @default(cuid())
+  orderId       Int
+  productId     String @db.VarChar(191)
+  productName   String @db.VarChar(100)
+  imageUrl      String? @db.VarChar(500)
+  optionsText   String @default("") @db.VarChar(500)
+  basePriceFen  Int
+  unitPriceFen  Int
+  quantity      Int
+  lineTotalFen  Int
+  order         Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}

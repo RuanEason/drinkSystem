@@ -1,0 +1,138 @@
+import "server-only";
+
+import { prisma } from "@/lib/prisma";
+import { createV2PaySignature, formatV2PayMoney, isV2PayTimestampFresh, parseV2PayMoney, verifyV2PaySignature, type V2PayParams } from "@/lib/v2pay";
+
+const defaultApiBaseUrl = "https://v2pay.ruantech.top";
+const supportedMethods = new Set(["web", "h5", "jump"]);
+const supportedPaymentTypes = new Set(["alipay", "wxpay", "qqpay"]);
+const supportedDevices = new Set(["pc", "mobile", "qq", "wechat", "alipay"]);
+
+export class PaymentRequestError extends Error {
+  constructor(public code: string, message: string, public status = 400) { super(message); }
+}
+
+type V2PayConfig = {
+  pid: string;
+  merchantPrivateKey: string;
+  platformPublicKey: string;
+  apiBaseUrl: string;
+  publicBaseUrl: string;
+  method: string;
+  device: string;
+  type: string;
+  timestampToleranceSeconds: number;
+};
+
+function getV2PayConfig(): V2PayConfig {
+  const pid = process.env.V2PAY_PID?.trim();
+  const merchantPrivateKey = process.env.V2PAY_MERCHANT_PRIVATE_KEY?.trim();
+  const platformPublicKey = process.env.V2PAY_PLATFORM_PUBLIC_KEY?.trim();
+  const publicBaseUrl = process.env.V2PAY_PUBLIC_BASE_URL?.trim().replace(/\/+$/, "");
+  if (!pid || !merchantPrivateKey || !platformPublicKey || !publicBaseUrl) {
+    throw new PaymentRequestError("PAYMENT_NOT_CONFIGURED", "V2Pay 在线支付尚未配置完整，请检查商户号、密钥和公网地址", 503);
+  }
+
+  const apiBaseUrl = (process.env.V2PAY_API_BASE_URL || defaultApiBaseUrl).trim().replace(/\/+$/, "");
+  try {
+    const apiUrl = new URL(apiBaseUrl);
+    const siteUrl = new URL(publicBaseUrl);
+    if (!/^https?:$/.test(apiUrl.protocol) || !/^https?:$/.test(siteUrl.protocol)) throw new Error("invalid protocol");
+  } catch {
+    throw new PaymentRequestError("PAYMENT_NOT_CONFIGURED", "V2Pay API 或站点地址配置无效", 503);
+  }
+
+  const method = process.env.V2PAY_METHOD?.trim() || "h5";
+  const device = process.env.V2PAY_DEVICE?.trim() || "mobile";
+  const type = process.env.V2PAY_TYPE?.trim() || "alipay";
+  const timestampToleranceSeconds = Number(process.env.V2PAY_TIMESTAMP_TOLERANCE_SECONDS || 600);
+  if (!supportedMethods.has(method) || !supportedDevices.has(device) || !supportedPaymentTypes.has(type) || !Number.isInteger(timestampToleranceSeconds) || timestampToleranceSeconds < 60) {
+    throw new PaymentRequestError("PAYMENT_NOT_CONFIGURED", "V2Pay 支付方式、设备或时间配置无效", 503);
+  }
+
+  return { pid, merchantPrivateKey, platformPublicKey, apiBaseUrl, publicBaseUrl, method, device, type, timestampToleranceSeconds };
+}
+
+function getClientIp(request?: Request) {
+  const forwarded = request?.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return forwarded || request?.headers.get("x-real-ip")?.trim() || "";
+}
+
+function providerError(message: string): never {
+  throw new PaymentRequestError("PAYMENT_PROVIDER_ERROR", message || "V2Pay 创建订单失败", 502);
+}
+
+export async function createV2PayRequest(orderId: number, request?: Request) {
+  const config = getV2PayConfig();
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    select: { id: true, status: true, totalFen: true, shop: { select: { name: true } } },
+  });
+  if (!order) throw new PaymentRequestError("NOT_FOUND", "订单不存在", 404);
+  if (order.status !== "READY_PENDING_PAYMENT") throw new PaymentRequestError("PAYMENT_NOT_READY", "订单当前还不能支付", 409);
+  if (order.totalFen <= 0) throw new PaymentRequestError("PAYMENT_NOT_REQUIRED", "该订单无需支付", 409);
+
+  const params: V2PayParams = {
+    pid: config.pid,
+    method: config.method,
+    device: config.device,
+    type: config.type,
+    out_trade_no: String(order.id),
+    notify_url: `${config.publicBaseUrl}/api/payment/v2pay/notify`,
+    return_url: `${config.publicBaseUrl}/orders/${order.id}`,
+    name: `订单 #${order.id}`,
+    money: formatV2PayMoney(order.totalFen),
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const clientIp = getClientIp(request);
+  if (clientIp) params.clientip = clientIp;
+
+  const signedParams = {
+    ...params,
+    sign: createV2PaySignature(params, config.merchantPrivateKey),
+    sign_type: "RSA",
+  };
+  const response = await fetch(`${config.apiBaseUrl}/api/pay/create`, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
+    body: new URLSearchParams(signedParams),
+    cache: "no-store",
+  });
+  const raw = await response.text();
+  let result: Record<string, unknown>;
+  try { result = JSON.parse(raw) as Record<string, unknown>; } catch { providerError("V2Pay 返回了无效数据"); }
+  if (!response.ok) providerError(typeof result.msg === "string" ? result.msg : `V2Pay HTTP ${response.status}`);
+  if (String(result.sign_type || "").toUpperCase() !== "RSA" || !isV2PayTimestampFresh(String(result.timestamp || ""), Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(result, config.platformPublicKey)) {
+    providerError("V2Pay 返回验签失败");
+  }
+  if (Number(result.code) !== 0) providerError(typeof result.msg === "string" ? result.msg : "V2Pay 创建订单失败");
+
+  const payType = String(result.pay_type || "");
+  const payInfo = typeof result.pay_info === "string" ? result.pay_info : result.pay_info == null ? "" : JSON.stringify(result.pay_info);
+  if (!payType || !payInfo) providerError("V2Pay 未返回支付内容");
+  return { payType, payInfo, tradeNo: typeof result.trade_no === "string" ? result.trade_no : "" };
+}
+
+export async function handleV2PayNotify(params: Record<string, string>) {
+  const config = getV2PayConfig();
+  if (params.pid !== config.pid || params.sign_type?.toUpperCase() !== "RSA" || !isV2PayTimestampFresh(params.timestamp, Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(params, config.platformPublicKey)) return false;
+  if (params.trade_status !== "TRADE_SUCCESS") return false;
+
+  const orderId = Number(params.out_trade_no);
+  const paidFen = parseV2PayMoney(params.money);
+  if (!Number.isInteger(orderId) || orderId < 1 || paidFen === null) return false;
+
+  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { status: true, totalFen: true } });
+  if (!order || order.totalFen !== paidFen) return false;
+  if (order.status === "COMPLETED") return true;
+  if (order.status !== "READY_PENDING_PAYMENT") return false;
+
+  const now = new Date();
+  const updated = await prisma.order.updateMany({
+    where: { id: orderId, status: "READY_PENDING_PAYMENT", totalFen: paidFen },
+    data: { status: "COMPLETED", paidAt: now, completedAt: now },
+  });
+  if (updated.count === 1) return true;
+  const latest = await prisma.order.findUnique({ where: { id: orderId }, select: { status: true } });
+  return latest?.status === "COMPLETED";
+}
