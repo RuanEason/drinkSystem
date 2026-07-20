@@ -92,15 +92,34 @@ export async function createV2PayRequest(orderId: number, request?: Request) {
     sign: createV2PaySignature(params, config.merchantPrivateKey),
     sign_type: "RSA",
   };
-  const response = await fetch(`${config.apiBaseUrl}/api/pay/create`, {
-    method: "POST",
-    headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
-    body: new URLSearchParams(signedParams),
-    cache: "no-store",
-  });
+  let response: Response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    response = await fetch(`${config.apiBaseUrl}/api/pay/create`, {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
+      body: new URLSearchParams(signedParams),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (error) {
+    providerError(error instanceof DOMException && error.name === "AbortError" ? "V2Pay 请求超时" : "V2Pay 网络请求失败");
+  } finally {
+    clearTimeout(timeout);
+  }
+
   const raw = await response.text();
   let result: Record<string, unknown>;
-  try { result = JSON.parse(raw) as Record<string, unknown>; } catch { providerError("V2Pay 返回了无效数据"); }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    result = parsed as Record<string, unknown>;
+  } catch {
+    providerError(raw.trimStart().startsWith("<") || response.headers.get("content-type")?.includes("text/html")
+      ? "V2Pay 返回了 HTML 页面，请检查支付接口地址或反向代理"
+      : "V2Pay 返回了无效数据");
+  }
   if (Number(result.code) !== 0) providerError(typeof result.msg === "string" ? result.msg : `V2Pay HTTP ${response.status}`);
   if (!response.ok) providerError(`V2Pay HTTP ${response.status}`);
   if (String(result.sign_type || "").toUpperCase() !== "RSA" || !isV2PayTimestampFresh(String(result.timestamp || ""), Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(result, config.platformPublicKey)) {

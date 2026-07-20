@@ -13,6 +13,20 @@ import type { OrderDTO } from "@/lib/types";
 
 type PaymentResponse = { payType?: string; payInfo?: unknown; error?: string };
 
+function parsePaymentResponse(raw: string, status: number) {
+  if (!raw.trim()) {
+    throw new Error(`支付接口返回空响应（HTTP ${status}），请检查开发服务器或反向代理。`);
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    return parsed as PaymentResponse;
+  } catch {
+    throw new Error(`支付接口返回了非 JSON 响应（HTTP ${status}），请检查支付服务地址或反向代理。`);
+  }
+}
+
 function paymentTypeLabel(payType: string) {
   if (payType === "sms_forwarder") return "短信转发收款";
   if (payType === "qrcode") return "扫码支付";
@@ -72,7 +86,7 @@ export function OrderDetailClient({ id, initialOrder }: { id: number; initialOrd
     setPaymentDetails(null);
     try {
       const response = await fetch(`/api/orders/${id}/payment`, { method: "POST", cache: "no-store" });
-      const result = await response.json() as PaymentResponse;
+      const result = parsePaymentResponse(await response.text(), response.status);
       if (!response.ok) throw new Error(result.error || "发起支付失败，请稍后重试");
       if (!result.payType || !result.payInfo) throw new Error("支付平台未返回支付内容");
       if (typeof result.payInfo === "string" && ["jump", "identity", "urlscheme"].includes(result.payType)) {
