@@ -20,20 +20,35 @@ const keys = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const providerPrivateKey = keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const providerPublicKey = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
 
-function signedQueryResponse() {
+function signedQueryResponse(overrides: Partial<{ status: number; money: string }> = {}) {
   const payload = {
     code: 0,
     msg: "success",
     trade_no: "PAY-9",
     out_trade_no: "9",
     status: 0,
+    money: "1.00",
     timestamp: String(Math.floor(Date.now() / 1000)),
+    ...overrides,
   };
   return {
     ...payload,
     sign: createV2PaySignature(payload, providerPrivateKey),
     sign_type: "RSA",
   };
+}
+
+function signedCreateResponse() {
+  const payload = {
+    code: 0,
+    msg: "success",
+    trade_no: "PAY-9",
+    out_trade_no: "order-token-9",
+    pay_type: "qrcode",
+    pay_info: "https://pay.example.test/qr/9",
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  return { ...payload, sign: createV2PaySignature(payload, providerPrivateKey), sign_type: "RSA" };
 }
 
 describe("payment order reuse", () => {
@@ -51,34 +66,38 @@ describe("payment order reuse", () => {
     vi.stubEnv("V2PAY_MOBILE_PAYMENT_URL", "https://qr.alipay.com/fkx16627onfe3f16lc8sx5b");
   });
 
-  it("queries an existing provider order without creating it again", async () => {
-    prismaMock.order.findUnique.mockResolvedValueOnce({
+  it("creates a provider order directly when local payment information is empty", async () => {
+    prismaMock.order.findUnique.mockResolvedValue({
       id: 9,
+      idempotencyToken: "order-token-9",
       status: "READY_PENDING_PAYMENT",
       totalFen: 100,
       paymentPayType: null,
       paymentPayInfo: null,
       paymentTradeNo: null,
     });
-    prismaMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedQueryResponse()), { status: 200, headers: { "content-type": "application/json" } }));
+    prismaMock.order.updateMany.mockResolvedValue({ count: 1 });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedCreateResponse()), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(createV2PayRequest(9)).rejects.toMatchObject({ code: "PAYMENT_INFO_NOT_CACHED", status: 409 });
+    await expect(createV2PayRequest(9)).resolves.toMatchObject({ payType: "qrcode", tradeNo: "PAY-9" });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/query");
-    expect(prismaMock.order.updateMany).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/create");
+    expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get("out_trade_no")).toBe("order-token-9");
+    expect(prismaMock.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ paymentPayType: "qrcode" }) }));
   });
 
-  it("returns saved payment information without contacting the provider", async () => {
+  it("returns saved payment information after confirming the provider order", async () => {
     prismaMock.order.findUnique.mockResolvedValueOnce({
       id: 9,
+      idempotencyToken: "order-token-9",
       status: "READY_PENDING_PAYMENT",
       totalFen: 100,
       paymentPayType: "sms_forwarder",
       paymentPayInfo: { amount: "1.00", message: "请按金额付款" },
       paymentTradeNo: "PAY-9",
+      paymentCreatedAt: null,
     });
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedQueryResponse()), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
@@ -93,5 +112,45 @@ describe("payment order reuse", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/query");
+    expect(new URLSearchParams(fetchMock.mock.calls[0][1].body).get("trade_no")).toBe("PAY-9");
+  });
+
+  it("does not mark a local order paid when the provider amount is different", async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 9,
+      idempotencyToken: "order-token-9",
+      status: "READY_PENDING_PAYMENT",
+      totalFen: 100,
+      paymentPayType: "qrcode",
+      paymentPayInfo: "https://pay.example.test/qr/9",
+      paymentTradeNo: "PAY-9",
+      paymentCreatedAt: new Date(),
+    });
+    const response = signedQueryResponse({ money: "1.01", status: 1 });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(response), { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(createV2PayRequest(9)).rejects.toMatchObject({ code: "PAYMENT_AMOUNT_MISMATCH", status: 409 });
+    expect(prismaMock.order.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: "COMPLETED" }) }));
+  });
+
+  it("does not create a duplicate when only part of the local payment data was saved", async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 9,
+      idempotencyToken: "order-token-9",
+      status: "READY_PENDING_PAYMENT",
+      totalFen: 100,
+      paymentPayType: "qrcode",
+      paymentPayInfo: null,
+      paymentTradeNo: "PAY-9",
+      paymentCreatedAt: new Date(),
+    });
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedQueryResponse()), { status: 200, headers: { "content-type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(createV2PayRequest(9)).rejects.toMatchObject({ code: "PAYMENT_INFO_INCOMPLETE", status: 409 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/query");
+    expect(prismaMock.order.updateMany).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ paymentPayType: "qrcode" }) }));
   });
 });

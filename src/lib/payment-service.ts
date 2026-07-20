@@ -105,6 +105,10 @@ function getCachedPayment(order: Pick<PaymentOrderRecord, "paymentPayType" | "pa
   };
 }
 
+function hasPaymentAttempt(order: Pick<PaymentOrderRecord, "paymentPayType" | "paymentPayInfo" | "paymentTradeNo" | "paymentCreatedAt">) {
+  return Boolean(order.paymentPayType || order.paymentPayInfo !== null || order.paymentTradeNo || order.paymentCreatedAt);
+}
+
 function isPaymentExpired(payment: PaymentRequestResult) {
   if (!payment.expiresAt) return false;
   const expiresAt = Date.parse(payment.expiresAt);
@@ -121,7 +125,7 @@ async function createV2PayRequestFromProvider(orderId: number, request?: Request
   const config = getV2PayConfig();
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    select: { id: true, status: true, totalFen: true, shop: { select: { name: true } } },
+    select: { id: true, idempotencyToken: true, status: true, totalFen: true, shop: { select: { name: true } } },
   });
   if (!order) throw new PaymentRequestError("NOT_FOUND", "订单不存在", 404);
   if (order.status !== "READY_PENDING_PAYMENT") throw new PaymentRequestError("PAYMENT_NOT_READY", "订单当前还不能支付", 409);
@@ -132,7 +136,7 @@ async function createV2PayRequestFromProvider(orderId: number, request?: Request
     method: config.method,
     device: config.device,
     type: config.type,
-    out_trade_no: String(order.id),
+    out_trade_no: order.idempotencyToken,
     notify_url: `${config.publicBaseUrl}/api/payment/v2pay/notify`,
     return_url: `${config.publicBaseUrl}/orders/${order.id}`,
     name: `订单 #${order.id}`,
@@ -194,17 +198,17 @@ async function createV2PayRequestFromProvider(orderId: number, request?: Request
   };
 }
 
-type V2PayQueryResult = { tradeNo: string; status: number };
+type V2PayQueryResult = { tradeNo: string; status: number; moneyFen: number | null };
 
 function isV2PayOrderNotFound(message: string) {
   return /不存在|未找到|not[ _-]?found|not[ _-]?exist/i.test(message);
 }
 
-async function queryV2PayOrder(orderId: number): Promise<V2PayQueryResult | null> {
+async function queryV2PayOrder({ tradeNo, outTradeNo }: { tradeNo?: string; outTradeNo: string }): Promise<V2PayQueryResult | null> {
   const config = getV2PayConfig();
   const params = {
     pid: config.pid,
-    out_trade_no: String(orderId),
+    ...(tradeNo ? { trade_no: tradeNo } : { out_trade_no: outTradeNo }),
     timestamp: String(Math.floor(Date.now() / 1000)),
   };
   const signedParams = { ...params, sign: createV2PaySignature(params, config.merchantPrivateKey), sign_type: "RSA" };
@@ -245,7 +249,11 @@ async function queryV2PayOrder(orderId: number): Promise<V2PayQueryResult | null
     providerError(message || `V2Pay 查询 HTTP ${response.status}`);
   }
   if (!response.ok) providerError(`V2Pay 查询 HTTP ${response.status}`);
-  return { tradeNo: typeof result.trade_no === "string" ? result.trade_no : "", status: Number(result.status) };
+  return {
+    tradeNo: typeof result.trade_no === "string" ? result.trade_no : "",
+    status: Number(result.status),
+    moneyFen: typeof result.money === "string" ? parseV2PayMoney(result.money) : null,
+  };
 }
 
 export async function createV2PayRequest(orderId: number, request?: Request): Promise<PaymentRequestResult> {
@@ -253,6 +261,7 @@ export async function createV2PayRequest(orderId: number, request?: Request): Pr
     where: { id: orderId },
     select: {
       id: true,
+      idempotencyToken: true,
       status: true,
       totalFen: true,
       paymentPayType: true,
@@ -269,15 +278,19 @@ export async function createV2PayRequest(orderId: number, request?: Request): Pr
   if (active) return active;
 
   const pending = (async () => {
-    const existingProviderOrder = await queryV2PayOrder(orderId);
-    if (existingProviderOrder) {
-      if (existingProviderOrder.tradeNo) {
+    const cached = getCachedPayment(order);
+    if (hasPaymentAttempt(order)) {
+      const existingProviderOrder = await queryV2PayOrder({ tradeNo: order.paymentTradeNo ?? undefined, outTradeNo: order.idempotencyToken });
+      if (existingProviderOrder?.tradeNo && !order.paymentTradeNo) {
         await prisma.order.updateMany({
-          where: { id: orderId, paymentPayType: null, paymentPayInfo: { equals: Prisma.DbNull } },
+          where: { id: orderId, paymentPayType: { not: null }, paymentPayInfo: { not: Prisma.DbNull } },
           data: { paymentTradeNo: existingProviderOrder.tradeNo, paymentCreatedAt: new Date() },
         });
       }
-      if (existingProviderOrder.status === 1) {
+      if (existingProviderOrder?.status === 1) {
+        if (existingProviderOrder.moneyFen !== order.totalFen) {
+          throw new PaymentRequestError("PAYMENT_AMOUNT_MISMATCH", "支付平台返回的金额与本地订单金额不一致，未确认支付，请重新发起支付", 409);
+        }
         const now = new Date();
         await prisma.order.updateMany({
           where: { id: orderId, status: "READY_PENDING_PAYMENT" },
@@ -285,15 +298,13 @@ export async function createV2PayRequest(orderId: number, request?: Request): Pr
         });
         throw new PaymentRequestError("PAYMENT_ALREADY_COMPLETED", "码支付平台显示该订单已经支付，本地订单已同步完成", 409);
       }
-      const cached = getCachedPayment(order);
-      if (cached && !isPaymentExpired(cached)) return cached;
-      if (cached && isPaymentExpired(cached)) await cancelV2PayRequest(orderId);
-      if (!cached) {
-        throw new PaymentRequestError("PAYMENT_INFO_NOT_CACHED", "码支付平台已有该订单，但本地没有保存支付信息。为避免重复创建，系统没有再次下单，请重新获取原支付页面或联系管理员", 409);
+      if (existingProviderOrder?.status === 0) {
+        if (cached && !isPaymentExpired(cached)) return cached;
+        if (cached && isPaymentExpired(cached)) await cancelV2PayRequest(orderId);
+        if (!cached) throw new PaymentRequestError("PAYMENT_INFO_INCOMPLETE", "本地已记录支付订单，但支付信息没有完整保存。为避免重复创建，系统不会重新下单，请关闭原支付订单后重试", 409);
       }
-    } else {
-      const cached = getCachedPayment(order);
-      if (cached) await clearPaymentCache(orderId);
+      if (!existingProviderOrder) await clearPaymentCache(orderId);
+      else if (existingProviderOrder.status !== 0) throw new PaymentRequestError("PAYMENT_ORDER_NOT_RECREATED", "码支付平台已有该支付订单，但当前状态不能重新创建。为避免重复订单，请先关闭原支付订单后重试", 409);
     }
     const created = await createV2PayRequestFromProvider(orderId, request);
     const saved = await prisma.order.updateMany({
@@ -342,7 +353,7 @@ function isV2PayOrderClosed(message: string) {
 export async function cancelV2PayRequest(orderId: number) {
   const order = await prisma.order.findUnique({
     where: { id: orderId },
-    select: { id: true, status: true, paymentPayType: true, paymentPayInfo: true, paymentTradeNo: true },
+    select: { id: true, idempotencyToken: true, status: true, paymentPayType: true, paymentPayInfo: true, paymentTradeNo: true },
   });
   if (!order) throw new PaymentRequestError("NOT_FOUND", "订单不存在", 404);
   if (order.status !== "READY_PENDING_PAYMENT") return { cancelled: false };
@@ -351,7 +362,7 @@ export async function cancelV2PayRequest(orderId: number) {
   const config = getV2PayConfig();
   const params = {
     pid: config.pid,
-    ...(order.paymentTradeNo ? { trade_no: order.paymentTradeNo } : { out_trade_no: String(order.id) }),
+    ...(order.paymentTradeNo ? { trade_no: order.paymentTradeNo } : { out_trade_no: order.idempotencyToken }),
     timestamp: String(Math.floor(Date.now() / 1000)),
   };
   const signedParams = { ...params, sign: createV2PaySignature(params, config.merchantPrivateKey), sign_type: "RSA" };
@@ -400,12 +411,17 @@ export async function handleV2PayNotify(params: Record<string, string>) {
   if (params.pid !== config.pid || params.sign_type?.toUpperCase() !== "RSA" || !isV2PayTimestampFresh(params.timestamp, Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(params, config.platformPublicKey)) return false;
   if (params.trade_status !== "TRADE_SUCCESS") return false;
 
-  const orderId = Number(params.out_trade_no);
+  const merchantOrderNo = params.out_trade_no?.trim();
   const paidFen = parseV2PayMoney(params.money);
-  if (!Number.isInteger(orderId) || orderId < 1 || paidFen === null) return false;
+  if (!merchantOrderNo || paidFen === null) return false;
 
-  const order = await prisma.order.findUnique({ where: { id: orderId }, select: { status: true, totalFen: true } });
+  const order = /^\d+$/.test(merchantOrderNo)
+    ? await prisma.order.findUnique({ where: { id: Number(merchantOrderNo) }, select: { id: true, idempotencyToken: true, paymentTradeNo: true, status: true, totalFen: true } })
+    : await prisma.order.findUnique({ where: { idempotencyToken: merchantOrderNo }, select: { id: true, idempotencyToken: true, paymentTradeNo: true, status: true, totalFen: true } });
   if (!order || order.totalFen !== paidFen) return false;
+  if (/^\d+$/.test(merchantOrderNo) && order.paymentTradeNo !== params.trade_no) return false;
+  if (order.paymentTradeNo && order.paymentTradeNo !== params.trade_no) return false;
+  const orderId = order.id;
   if (order.status === "COMPLETED") return true;
   if (order.status !== "READY_PENDING_PAYMENT") return false;
 
