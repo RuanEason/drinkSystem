@@ -48,6 +48,7 @@ describe("payment order reuse", () => {
     vi.stubEnv("V2PAY_DEVICE", "mobile");
     vi.stubEnv("V2PAY_TYPE", "alipay");
     vi.stubEnv("V2PAY_TIMESTAMP_TOLERANCE_SECONDS", "600");
+    vi.stubEnv("V2PAY_MOBILE_PAYMENT_URL", "https://qr.alipay.com/fkx16627onfe3f16lc8sx5b");
   });
 
   it("queries an existing provider order without creating it again", async () => {
@@ -79,15 +80,18 @@ describe("payment order reuse", () => {
       paymentPayInfo: { amount: "1.00", message: "请按金额付款" },
       paymentTradeNo: "PAY-9",
     });
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(signedQueryResponse()), { status: 200, headers: { "content-type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(createV2PayRequest(9)).resolves.toEqual({
       payType: "sms_forwarder",
       payInfo: { amount: "1.00", message: "请按金额付款" },
       tradeNo: "PAY-9",
+      expiresAt: null,
+      mobilePaymentUrl: "https://qr.alipay.com/fkx16627onfe3f16lc8sx5b",
     });
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://provider.example.test/api/pay/query");
   });
 });

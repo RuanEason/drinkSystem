@@ -6,6 +6,68 @@ export type PaymentInfoDisplay = {
   fields: Array<{ label: string; value: string }>;
 };
 
+const expiryTimestampKeyPattern = /(?:expire|expires|expiry)[_-]?(?:at[_-]?)?timestamp/i;
+const expiryDateKeyPattern = /^(?:expire|expires|expiry)[_-]?(?:at|time|date)?$/i;
+const expiryDurationKeyPattern = /(?:valid|expire|expires|expiry|ttl).*(?:second|seconds|minute|minutes|millisecond|milliseconds|ms)|expires?[_-]?in/i;
+
+function parseEpoch(value: unknown): Date | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value < 10_000_000_000 ? value * 1000 : value);
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (!text) return null;
+  if (/^\d+(?:\.\d+)?$/.test(text)) return parseEpoch(Number(text));
+  const parsed = Date.parse(text.replace(" ", "T"));
+  return Number.isNaN(parsed) ? null : new Date(parsed);
+}
+
+function parseDurationSeconds(value: unknown, key: string): number | null {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(numeric) || numeric <= 0) return null;
+  const normalized = key.toLowerCase();
+  if (normalized.includes("millisecond") || normalized.endsWith("ms")) return numeric / 1000;
+  if (normalized.includes("minute")) return numeric * 60;
+  return numeric;
+}
+
+export function getPaymentExpiry(value: unknown, createdAt: Date | string | number | null = null): Date | null {
+  let absolute: Date | null = null;
+  let durationSeconds: number | null = null;
+  const seen = new Set<unknown>();
+
+  const visit = (current: unknown, key = "") => {
+    if (current === null || current === undefined) return;
+    if (typeof current === "object") {
+      if (seen.has(current)) return;
+      seen.add(current);
+    }
+    if (expiryTimestampKeyPattern.test(key)) {
+      absolute ??= parseEpoch(current);
+      return;
+    }
+    if (expiryDateKeyPattern.test(key)) {
+      absolute ??= parseEpoch(current);
+      return;
+    }
+    if (expiryDurationKeyPattern.test(key)) {
+      durationSeconds ??= parseDurationSeconds(current, key);
+    }
+    if (Array.isArray(current)) {
+      current.forEach((item) => visit(item, key));
+    } else if (isRecord(current)) {
+      Object.entries(current).forEach(([entryKey, entryValue]) => visit(entryValue, entryKey));
+    }
+  };
+
+  visit(value);
+  if (absolute) return absolute;
+  if (durationSeconds === null || createdAt === null) return null;
+  const created = createdAt instanceof Date ? createdAt : new Date(createdAt);
+  if (Number.isNaN(created.getTime())) return null;
+  return new Date(created.getTime() + durationSeconds * 1000);
+}
+
 const qrKeyPattern = /(?:qr|qrcode|code[_-]?url|pay[_-]?url|payment[_-]?url)/i;
 const qrValueKeyPattern = /^(?:data|value|url|code|payload|content)$/i;
 const imageKeyPattern = /(?:image|img|qr[_-]?image|qrcode[_-]?image)/i;
