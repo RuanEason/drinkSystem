@@ -143,6 +143,10 @@ model Order {
   readyAt               DateTime?
   paidAt                DateTime?
   completedAt           DateTime?
+  paymentPayType        String?   @db.VarChar(50)
+  paymentPayInfo        Json?
+  paymentTradeNo        String?   @db.VarChar(191)
+  paymentCreatedAt      DateTime?
   updatedAt             DateTime    @updatedAt
   shop                  Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
   items                 OrderItem[]

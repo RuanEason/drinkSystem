@@ -1,5 +1,6 @@
 import "server-only";
 
+import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { createV2PaySignature, formatV2PayMoney, isV2PayTimestampFresh, parseV2PayMoney, verifyV2PaySignature, type V2PayParams } from "@/lib/v2pay";
 
@@ -62,7 +63,33 @@ function providerError(message: string): never {
   throw new PaymentRequestError("PAYMENT_PROVIDER_ERROR", message || "V2Pay 创建订单失败", 502);
 }
 
-export async function createV2PayRequest(orderId: number, request?: Request) {
+export type PaymentRequestResult = { payType: string; payInfo: unknown; tradeNo: string };
+
+type PaymentOrderRecord = {
+  id: number;
+  status: string;
+  totalFen: number;
+  paymentPayType: string | null;
+  paymentPayInfo: Prisma.JsonValue | null;
+  paymentTradeNo: string | null;
+};
+
+function getCachedPayment(order: Pick<PaymentOrderRecord, "paymentPayType" | "paymentPayInfo" | "paymentTradeNo">): PaymentRequestResult | null {
+  if (!order.paymentPayType || order.paymentPayInfo === null) return null;
+  return {
+    payType: order.paymentPayType,
+    payInfo: order.paymentPayInfo,
+    tradeNo: order.paymentTradeNo ?? "",
+  };
+}
+
+function toPaymentJson(value: unknown): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
+
+const inFlightPaymentRequests = new Map<number, Promise<PaymentRequestResult>>();
+
+async function createV2PayRequestFromProvider(orderId: number, request?: Request): Promise<PaymentRequestResult> {
   const config = getV2PayConfig();
   const order = await prisma.order.findUnique({
     where: { id: orderId },
@@ -130,6 +157,129 @@ export async function createV2PayRequest(orderId: number, request?: Request) {
   const payInfo = result.pay_info;
   if (!payType || !payInfo) providerError("V2Pay 未返回支付内容");
   return { payType, payInfo, tradeNo: typeof result.trade_no === "string" ? result.trade_no : "" };
+}
+
+type V2PayQueryResult = { tradeNo: string; status: number };
+
+function isV2PayOrderNotFound(message: string) {
+  return /不存在|未找到|not[ _-]?found|not[ _-]?exist/i.test(message);
+}
+
+async function queryV2PayOrder(orderId: number): Promise<V2PayQueryResult | null> {
+  const config = getV2PayConfig();
+  const params = {
+    pid: config.pid,
+    out_trade_no: String(orderId),
+    timestamp: String(Math.floor(Date.now() / 1000)),
+  };
+  const signedParams = { ...params, sign: createV2PaySignature(params, config.merchantPrivateKey), sign_type: "RSA" };
+  let response: Response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15_000);
+  try {
+    response = await fetch(`${config.apiBaseUrl}/api/pay/query`, {
+      method: "POST",
+      headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
+      body: new URLSearchParams(signedParams),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (error) {
+    providerError(error instanceof DOMException && error.name === "AbortError" ? "V2Pay 查询请求超时" : "V2Pay 查询网络请求失败");
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const raw = await response.text();
+  let result: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    result = parsed as Record<string, unknown>;
+  } catch {
+    providerError(raw.trimStart().startsWith("<") || response.headers.get("content-type")?.includes("text/html")
+      ? "V2Pay 查询返回了 HTML 页面，请检查支付接口地址或反向代理"
+      : "V2Pay 查询返回了无效数据");
+  }
+  if (String(result.sign_type || "").toUpperCase() !== "RSA" || !isV2PayTimestampFresh(String(result.timestamp || ""), Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(result, config.platformPublicKey)) {
+    providerError("V2Pay 查询返回验签失败");
+  }
+  if (Number(result.code) !== 0) {
+    const message = typeof result.msg === "string" ? result.msg : "";
+    if (isV2PayOrderNotFound(message)) return null;
+    providerError(message || `V2Pay 查询 HTTP ${response.status}`);
+  }
+  if (!response.ok) providerError(`V2Pay 查询 HTTP ${response.status}`);
+  return { tradeNo: typeof result.trade_no === "string" ? result.trade_no : "", status: Number(result.status) };
+}
+
+export async function createV2PayRequest(orderId: number, request?: Request): Promise<PaymentRequestResult> {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    select: {
+      id: true,
+      status: true,
+      totalFen: true,
+      paymentPayType: true,
+      paymentPayInfo: true,
+      paymentTradeNo: true,
+    },
+  });
+  if (!order) throw new PaymentRequestError("NOT_FOUND", "订单不存在", 404);
+  if (order.status !== "READY_PENDING_PAYMENT") throw new PaymentRequestError("PAYMENT_NOT_READY", "订单当前还不能支付", 409);
+  if (order.totalFen <= 0) throw new PaymentRequestError("PAYMENT_NOT_REQUIRED", "该订单无需支付", 409);
+
+  const cached = getCachedPayment(order);
+  if (cached) return cached;
+
+  const active = inFlightPaymentRequests.get(orderId);
+  if (active) return active;
+
+  const pending = (async () => {
+    const existingProviderOrder = await queryV2PayOrder(orderId);
+    if (existingProviderOrder) {
+      if (existingProviderOrder.tradeNo) {
+        await prisma.order.updateMany({
+          where: { id: orderId, paymentPayType: null, paymentPayInfo: { equals: Prisma.DbNull } },
+          data: { paymentTradeNo: existingProviderOrder.tradeNo, paymentCreatedAt: new Date() },
+        });
+      }
+      if (existingProviderOrder.status === 1) {
+        const now = new Date();
+        await prisma.order.updateMany({
+          where: { id: orderId, status: "READY_PENDING_PAYMENT" },
+          data: { status: "COMPLETED", paidAt: now, completedAt: now },
+        });
+        throw new PaymentRequestError("PAYMENT_ALREADY_COMPLETED", "码支付平台显示该订单已经支付，本地订单已同步完成", 409);
+      }
+      throw new PaymentRequestError("PAYMENT_INFO_NOT_CACHED", "码支付平台已有该订单，但本地没有保存支付信息。为避免重复创建，系统没有再次下单，请重新获取原支付页面或联系管理员", 409);
+    }
+    const created = await createV2PayRequestFromProvider(orderId, request);
+    const saved = await prisma.order.updateMany({
+      where: { id: orderId, paymentPayType: null, paymentPayInfo: { equals: Prisma.DbNull } },
+      data: {
+        paymentPayType: created.payType,
+        paymentPayInfo: toPaymentJson(created.payInfo),
+        paymentTradeNo: created.tradeNo || null,
+        paymentCreatedAt: new Date(),
+      },
+    });
+    if (saved.count === 0) {
+      const latest = await prisma.order.findUnique({
+        where: { id: orderId },
+        select: { paymentPayType: true, paymentPayInfo: true, paymentTradeNo: true },
+      });
+      const latestCached = latest && getCachedPayment(latest);
+      if (latestCached) return latestCached;
+    }
+    return created;
+  })();
+  inFlightPaymentRequests.set(orderId, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inFlightPaymentRequests.get(orderId) === pending) inFlightPaymentRequests.delete(orderId);
+  }
 }
 
 export async function handleV2PayNotify(params: Record<string, string>) {

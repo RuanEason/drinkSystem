@@ -43,13 +43,34 @@ type SerializableOrder = Omit<OrderDTO, "createdAt" | "confirmedAt" | "readyAt" 
 };
 
 export function serializeOrder(order: SerializableOrder): OrderDTO {
+  const {
+    id,
+    status,
+    subtotalFen,
+    discountFen,
+    totalFen,
+    promotionThresholdFen,
+    promotionDiscountFen,
+    createdAt,
+    confirmedAt,
+    readyAt,
+    paidAt,
+    completedAt,
+    items,
+  } = order;
   return {
-    ...order,
-    status: order.status as OrderStatusValue,
-    createdAt: order.createdAt.toISOString(),
-    confirmedAt: order.confirmedAt?.toISOString() ?? null,
-    readyAt: order.readyAt?.toISOString() ?? null,
-    paidAt: order.paidAt?.toISOString() ?? null,
-    completedAt: order.completedAt?.toISOString() ?? null,
+    id,
+    status: status as OrderStatusValue,
+    subtotalFen,
+    discountFen,
+    totalFen,
+    promotionThresholdFen,
+    promotionDiscountFen,
+    createdAt: createdAt.toISOString(),
+    confirmedAt: confirmedAt?.toISOString() ?? null,
+    readyAt: readyAt?.toISOString() ?? null,
+    paidAt: paidAt?.toISOString() ?? null,
+    completedAt: completedAt?.toISOString() ?? null,
+    items,
   };
 }
