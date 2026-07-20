@@ -42,7 +42,7 @@ function getV2PayConfig(): V2PayConfig {
     throw new PaymentRequestError("PAYMENT_NOT_CONFIGURED", "V2Pay API 或站点地址配置无效", 503);
   }
 
-  const method = process.env.V2PAY_METHOD?.trim() || "h5";
+  const method = process.env.V2PAY_METHOD?.trim() || "web";
   const device = process.env.V2PAY_DEVICE?.trim() || "mobile";
   const type = process.env.V2PAY_TYPE?.trim() || "alipay";
   const timestampToleranceSeconds = Number(process.env.V2PAY_TIMESTAMP_TOLERANCE_SECONDS || 600);
@@ -101,14 +101,14 @@ export async function createV2PayRequest(orderId: number, request?: Request) {
   const raw = await response.text();
   let result: Record<string, unknown>;
   try { result = JSON.parse(raw) as Record<string, unknown>; } catch { providerError("V2Pay 返回了无效数据"); }
-  if (!response.ok) providerError(typeof result.msg === "string" ? result.msg : `V2Pay HTTP ${response.status}`);
+  if (Number(result.code) !== 0) providerError(typeof result.msg === "string" ? result.msg : `V2Pay HTTP ${response.status}`);
+  if (!response.ok) providerError(`V2Pay HTTP ${response.status}`);
   if (String(result.sign_type || "").toUpperCase() !== "RSA" || !isV2PayTimestampFresh(String(result.timestamp || ""), Date.now(), config.timestampToleranceSeconds) || !verifyV2PaySignature(result, config.platformPublicKey)) {
     providerError("V2Pay 返回验签失败");
   }
-  if (Number(result.code) !== 0) providerError(typeof result.msg === "string" ? result.msg : "V2Pay 创建订单失败");
 
   const payType = String(result.pay_type || "");
-  const payInfo = typeof result.pay_info === "string" ? result.pay_info : result.pay_info == null ? "" : JSON.stringify(result.pay_info);
+  const payInfo = result.pay_info;
   if (!payType || !payInfo) providerError("V2Pay 未返回支付内容");
   return { payType, payInfo, tradeNo: typeof result.trade_no === "string" ? result.trade_no : "" };
 }
